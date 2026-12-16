@@ -1,15 +1,25 @@
+//! Screen Switch OpenDeck action.
+//!
+//! [`CycleStatusWindow`] is the plugin's only action (UUID
+//! `io.github.Iwo24pl.rs-ulanzi-d200.cycle`, also listed in
+//! `manifest.json`). Pressing and releasing it sends a cycle command to the
+//! daemon, which rotates the wide status tile between stats, clock and blank.
+
 use async_trait::async_trait;
 use log::info;
 use openaction::*;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+/// Action instance settings. `current` is a placeholder kept for settings
+/// compatibility; the active mode lives in the daemon config.
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct CycleStatusWindowSettings {
     pub current: u8,
 }
 
+/// Action that cycles the status display of the wide button.
 pub struct CycleStatusWindow {
     pub cycle_tx: mpsc::Sender<()>,
 }

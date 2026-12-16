@@ -1,3 +1,10 @@
+//! CPU / memory / GPU load sampling for the small status window.
+//!
+//! CPU and memory come from `sysinfo`. GPU load tries NVML first (NVIDIA,
+//! cross-platform, enabled by the default `nvidia` feature) and on Linux falls
+//! back to reading `gpu_busy_percent` from sysfs for AMD/Intel cards. Other
+//! combinations (e.g. AMD/Intel on Windows) report 0.
+
 #[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(target_os = "linux")]
@@ -7,6 +14,7 @@ use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 #[cfg(feature = "nvidia")]
 use nvml_wrapper::Nvml;
 
+/// Sampler for CPU, memory and GPU utilization percentages.
 pub struct SystemMonitor {
     sys: System,
     #[cfg(feature = "nvidia")]
@@ -14,6 +22,7 @@ pub struct SystemMonitor {
 }
 
 impl SystemMonitor {
+    /// Initialise the `sysinfo` handles and (if available) NVML.
     pub fn new() -> Self {
         let mut sys = System::new_with_specifics(
             RefreshKind::nothing()

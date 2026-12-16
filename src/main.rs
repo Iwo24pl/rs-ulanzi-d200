@@ -1,3 +1,15 @@
+//! OpenDeck plugin entry point for the Ulanzi D200 / D200H driver.
+//!
+//! Responsibilities:
+//! - parse CLI arguments (including Stream Deck single-dash aliases);
+//! - resolve and load `config.yaml`;
+//! - in plugin mode (`--pluginUUID`), start the `openaction` runtime, install
+//!   the [`openaction_client`] bridge, register the [`action`] action, and
+//!   forward hardware events to OpenDeck;
+//! - in daemon mode (`--daemon`), run the [`daemon`] loop standalone.
+//!
+//! See `docs/architecture.md` for the full lifecycle.
+
 mod action;
 mod config;
 mod daemon;
@@ -6,6 +18,9 @@ mod openaction_client;
 mod system_monitor;
 mod trace;
 
+/// Write a timestamped line to the always-on diagnostic trace file.
+///
+/// Backed by [`trace::logf`]; a no-op if the trace file could not be opened.
 macro_rules! tlog {
     ($($arg:tt)*) => { $crate::trace::logf(format_args!($($arg)*)) };
 }

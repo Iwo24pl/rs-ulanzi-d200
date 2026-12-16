@@ -1,3 +1,12 @@
+//! OpenDeck (OpenAction) event bridge.
+//!
+//! [`OpenActionBridge`] implements `GlobalEventHandler` and translates
+//! incoming OpenDeck events (`SetImage`, `ClearImage`, `SetBrightness`, device
+//! connect/disconnect, `plugin_ready`) into [`BridgeEvent`]s on an mpsc
+//! channel consumed by the daemon. It also re-registers known devices on
+//! `plugin_ready`, working around the initial `registerDevice` being dropped
+//! before the WebSocket is ready.
+
 use log::info;
 use openaction::OpenActionResult;
 use openaction::async_trait;
@@ -18,6 +27,7 @@ pub const DEVICE_COLS: u8 = 5;
 /// the OpenAction websocket was ready (silently dropped by `openaction`).
 pub type KnownDevices = Arc<Mutex<Vec<String>>>;
 
+/// Remember a device ID so `plugin_ready` can (re-)register it.
 pub async fn remember_device(devices: &KnownDevices, device_id: &str) {
     let mut guard = devices.lock().await;
     if !guard.iter().any(|d| d == device_id) {
@@ -25,6 +35,7 @@ pub async fn remember_device(devices: &KnownDevices, device_id: &str) {
     }
 }
 
+/// Commands/events sent from the OpenAction bridge to the daemon loop.
 #[allow(dead_code)]
 #[derive(Debug)]
 pub enum BridgeEvent {
@@ -46,6 +57,7 @@ pub enum BridgeEvent {
     DeviceDisconnected(String),
 }
 
+/// Global event handler that forwards OpenDeck events to the daemon.
 pub struct OpenActionBridge {
     pub tx: mpsc::Sender<BridgeEvent>,
     pub known_devices: KnownDevices,
@@ -56,6 +68,8 @@ impl OpenActionBridge {
         Self { tx, known_devices }
     }
 
+    /// Install this bridge as the process-wide OpenAction global event handler.
+    /// The bridge is leaked to obtain the required `'static` reference.
     pub fn register(self) {
         let leaked = Box::leak(Box::new(self));
         set_global_event_handler(leaked);

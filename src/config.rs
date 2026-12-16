@@ -1,3 +1,12 @@
+//! Plugin configuration (`config.yaml`).
+//!
+//! [`Config`] is a small YAML-serializable struct holding brightness, label
+//! style, the display mode of the small status window, and the stats polling
+//! interval. Paths are resolved relative to the executable first (OpenDeck's
+//! working directory on Windows is unpredictable) and values are clamped by
+//! [`Config::validate`] so a bad config cannot panic the daemon. See
+//! `docs/configuration.md`.
+
 use anyhow::{Context, Result};
 use log::warn;
 use serde::{Deserialize, Serialize};
@@ -5,8 +14,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Display-mode byte: PC stats (CPU/RAM/GPU).
 pub const WINDOW_MODE_STATUS: u8 = 0;
+/// Display-mode byte: clock.
 pub const WINDOW_MODE_CLOCK: u8 = 1;
+/// Display-mode byte: cleared/blank screen.
 pub const WINDOW_MODE_CLEAR: u8 = 2;
 
 /// tokio's `interval` panics on a zero period, and the D200 firmware cannot
@@ -14,6 +26,10 @@ pub const WINDOW_MODE_CLEAR: u8 = 2;
 const MIN_STATS_INTERVAL_MS: u64 = 100;
 const MAX_STATS_INTERVAL_MS: u64 = 60_000;
 
+/// Persistent plugin configuration.
+///
+/// Missing YAML fields fall back to their defaults. `filepath` is internal
+/// (not serialized) and records where [`Config::save`] writes.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Config {
     #[serde(default = "default_brightness")]
@@ -95,6 +111,8 @@ impl Config {
         }
     }
 
+    /// Read, parse, validate and resolve `path`. Records the resolved path in
+    /// `filepath` so later saves go to the same location.
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = Self::resolve_path(path);
         let content = fs::read_to_string(&path)
@@ -109,6 +127,8 @@ impl Config {
         Ok(config)
     }
 
+    /// Serialize to YAML and write to `filepath` (no-op if unset), creating
+    /// parent directories as needed.
     pub fn save(&self) -> Result<()> {
         if let Some(ref path) = self.filepath {
             let content =

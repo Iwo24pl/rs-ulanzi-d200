@@ -1,3 +1,15 @@
+//! Daemon event loop.
+//!
+//! [`UlanziDaemon`] owns the connected [`crate::device::UlanziDevice`]s and
+//! drives everything from a single `tokio::select!` loop:
+//! - applies plugin commands (`SetImage`, `ClearImage`, `SetBrightness`);
+//! - debounces and flushes staged icon changes to the device;
+//! - keeps the small status window updated with time and system stats;
+//! - forwards deduplicated button presses/releases as [`HardwareEvent`]s;
+//! - handles display-mode cycling requested by the Screen Switch action.
+//!
+//! See `docs/architecture.md` for the full description.
+
 use anyhow::Result;
 use async_hid::AsyncHidRead;
 use log::{debug, error, info, warn};
@@ -24,6 +36,7 @@ const MIN_FLUSH_INTERVAL: Duration = Duration::from_millis(150);
 const FLUSH_RETRY_DELAY: Duration = Duration::from_millis(500);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Events emitted towards OpenDeck (via `main.rs`'s forwarder task).
 #[derive(Debug, Clone)]
 pub enum HardwareEvent {
     KeyDown { device_id: String, key_index: u8 },
@@ -31,6 +44,7 @@ pub enum HardwareEvent {
     DeviceConnected { device_id: String },
 }
 
+/// Owns connected devices and runs the debounced main event loop.
 pub struct UlanziDaemon {
     devices: HashMap<String, UlanziDevice>,
     config: Config,
@@ -59,6 +73,7 @@ pub struct UlanziDaemon {
 }
 
 impl UlanziDaemon {
+    /// Create the daemon, connecting the first available device if present.
     pub async fn new(
         config: Config,
         plugin_cmd_rx: Option<mpsc::Receiver<BridgeEvent>>,
@@ -101,6 +116,11 @@ impl UlanziDaemon {
         })
     }
 
+    /// Run until a shutdown signal is received.
+    ///
+    /// Performs initial device setup (clear layout, brightness, label style,
+    /// startup status frame, device registration, reader tasks), drains
+    /// already-queued plugin commands, then enters the main event loop.
     pub async fn run(mut self) -> Result<()> {
         info!("Ulanzi Daemon started (debounced flush)");
 
@@ -529,6 +549,9 @@ impl UlanziDaemon {
         }
     }
 
+    /// Rotate `display_mode` (`status -> clock -> clear -> status`), save it,
+    /// and push the new frame to every device (sent twice because the firmware
+    /// renders one frame behind).
     async fn cycle_small_window(&mut self) {
         let current = self.config.display_mode;
         let new_mode = match current {

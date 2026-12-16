@@ -1,3 +1,15 @@
+//! Ulanzi D200 HID device layer.
+//!
+//! Handles device discovery and connection, packet framing, command encoding,
+//! button report parsing, image decoding/resizing/PNG encoding, and building
+//! the icon ZIP + manifest transferred to the device.
+//!
+//! Icon updates are staged in memory (`button_images`) and tracked in a
+//! `dirty` set. The first [`UlanziDevice::flush`] after connect sends the full
+//! layout via `OutSetButtons` (`0x0001`); later flushes send only changed
+//! buttons via `OutSetButtonIcon` (`0x000d`). See `docs/protocol.md` for the
+//! wire format.
+
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,13 +31,17 @@ use zip::write::FileOptions;
 // Constants
 // ---------------------------------------------------------------------------
 
+/// Ulanzi USB vendor ID.
 pub const VENDOR_ID: u16 = 0x2207;
+/// Ulanzi D200 / D200H USB product ID.
 pub const PRODUCT_ID: u16 = 0x0019;
+/// Prefix of OpenDeck device IDs; mirrors `DeviceNamespace` in the manifest.
 pub const DEVICE_NAMESPACE: &str = "e9";
 
 const PACKET_SIZE: usize = 1024;
 const HEADER: [u8; 2] = [0x7c, 0x7c];
 const USAGE_PAGE: u16 = 0x000c;
+/// Number of physical buttons (`0..=13`; the last one is the wide button).
 pub const NUM_BUTTONS: usize = 14;
 
 const MAX_COMMAND_PAYLOAD: usize = PACKET_SIZE - 8; // 1016
@@ -39,9 +55,11 @@ const WIDE_BUTTON: usize = 13;
 // Command protocol
 // ---------------------------------------------------------------------------
 
+/// Command IDs used in the 8-byte packet header (big-endian u16).
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CommandProtocol {
+    /// Full layout ZIP (first sync / full clear).
     OutSetButtons = 0x0001,
     OutSetSmallWindowData = 0x0006,
     OutSetBrightness = 0x000a,
@@ -56,6 +74,7 @@ pub enum CommandProtocol {
 // Button event
 // ---------------------------------------------------------------------------
 
+/// A parsed button press/release report from the device.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct ButtonEvent {
@@ -68,6 +87,7 @@ pub struct ButtonEvent {
 // Button data structure
 // ---------------------------------------------------------------------------
 
+/// Staged PNG icon and the UUID used for its ZIP filename (`Images/<uuid>.png`).
 #[derive(Clone)]
 pub struct ButtonImageData {
     pub image: Vec<u8>,
@@ -78,6 +98,7 @@ pub struct ButtonImageData {
 // Device handle
 // ---------------------------------------------------------------------------
 
+/// Open handle to one Ulanzi D200 with its staged icon state.
 pub struct UlanziDevice {
     writer: Arc<TokioMutex<DeviceWriter>>,
     reader: Option<DeviceReader>,
@@ -146,6 +167,7 @@ fn resize_square(img: &DynamicImage, size: u32) -> DynamicImage {
 impl UlanziDevice {
     // -- Construction -------------------------------------------------------
 
+    /// Enumerate HID devices and open the first one matching VID/PID/usage page.
     pub async fn connect() -> Result<Self> {
         let backend = HidBackend::default();
         let devices: Vec<_> = backend.enumerate().await?.collect().await;
@@ -224,6 +246,7 @@ impl UlanziDevice {
 
     // -- Report parsing -----------------------------------------------------
 
+    /// Parse an input report into a button event, if it is a valid button report.
     pub fn parse_report(buf: &[u8]) -> Option<ButtonEvent> {
         if buf.len() < 12 || buf[0..2] != HEADER {
             return None;
@@ -251,6 +274,7 @@ impl UlanziDevice {
 
     // -- High-level commands ------------------------------------------------
 
+    /// Send the small status-window frame (`mode|cpu|mem|time|gpu|24H|`).
     pub async fn set_small_window_data(
         &self,
         mode: u8,
@@ -269,6 +293,7 @@ impl UlanziDevice {
             .await
     }
 
+    /// Set screen brightness (clamped to 100%).
     pub async fn set_brightness(&self, brightness: u8) -> Result<()> {
         let brightness = brightness.min(100);
         let payload = brightness.to_string().into_bytes();
@@ -278,6 +303,7 @@ impl UlanziDevice {
         Ok(())
     }
 
+    /// Send the label style object as JSON to the device.
     pub async fn set_label_style(&self, style: &serde_json::Value) -> Result<()> {
         let payload = serde_json::to_vec(style)?;
         self.send_command(CommandProtocol::OutSetLabelStyle, &payload)
@@ -330,6 +356,8 @@ impl UlanziDevice {
         Ok(changed)
     }
 
+    /// Decode/resize/PNG-encode `image_data` (data URL or file path) into a
+    /// 196×196 icon PNG (see `encode_button_png`).
     fn encode_button_png(image_data: &str) -> Result<Vec<u8>> {
         let img = if image_data.starts_with("data:") {
             let url = DataUrl::process(image_data).map_err(|_| anyhow!("Invalid data URL"))?;
@@ -565,6 +593,8 @@ impl UlanziDevice {
         packets
     }
 
+    /// Build a single 1024-byte packet: header, command, LE total length,
+    /// payload (truncated to 1016 bytes), zero padding.
     fn build_packet(command: CommandProtocol, data: &[u8], total_length: u32) -> Vec<u8> {
         let mut packet = Vec::with_capacity(PACKET_SIZE);
         packet.extend_from_slice(&HEADER);
