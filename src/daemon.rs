@@ -15,7 +15,6 @@ use async_hid::AsyncHidRead;
 use log::{debug, error, info, warn};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use tokio::signal;
 use tokio::sync::mpsc;
 use tokio::time::{interval, sleep_until};
 
@@ -796,7 +795,7 @@ async fn shutdown_signal() {
     }
     #[cfg(windows)]
     {
-        match signal::ctrl_c().await {
+        match tokio::signal::ctrl_c().await {
             Ok(()) => info!("Received Ctrl-C, shutting down..."),
             Err(e) => {
                 error!("Failed to listen for Ctrl-C: {}", e);
