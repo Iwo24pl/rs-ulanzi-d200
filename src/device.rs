@@ -12,8 +12,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, anyhow};
 use async_hid::{AsyncHidWrite, DeviceReader, DeviceWriter, HidBackend};
@@ -45,6 +46,10 @@ const USAGE_PAGE: u16 = 0x000c;
 pub const NUM_BUTTONS: usize = 14;
 
 const MAX_COMMAND_PAYLOAD: usize = PACKET_SIZE - 8; // 1016
+
+/// Upper bound for one HID output report. A stalled write must not block the
+/// daemon loop (startup, keep-alive, brightness, flushes) indefinitely.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Index of the wide button in the 5x3 OpenDeck grid. It occupies the bottom
 /// right two cells (`3_2` and `4_2`); the official app writes the same icon to
@@ -98,16 +103,57 @@ pub struct ButtonImageData {
 // Device handle
 // ---------------------------------------------------------------------------
 
+/// Staged icon state guarded by a single mutex so a flush snapshot and the
+/// dirty/revision bookkeeping stay consistent even if an update arrives while
+/// a transfer is in flight.
+#[derive(Default)]
+struct IconState {
+    images: HashMap<usize, ButtonImageData>,
+    /// Buttons changed since the last successful sync.
+    dirty: HashSet<usize>,
+    /// Monotonic revision per button, bumped on every staged change.
+    revisions: HashMap<usize, u64>,
+    /// Cheap fingerprint of the last staged source (data URL or file + file
+    /// metadata) used to skip decoding identical images on page switches.
+    source_fingerprints: HashMap<usize, u64>,
+}
+
+impl IconState {
+    /// Drop dirty markers for buttons whose revision did not change while the
+    /// full layout was in flight. Buttons updated meanwhile stay dirty and are
+    /// sent incrementally by the next flush.
+    fn retain_dirty_after_full_sync(&mut self, sent: &HashMap<usize, u64>) {
+        self.dirty
+            .retain(|index| match (sent.get(index), self.revisions.get(index)) {
+                (Some(sent), Some(current)) => sent != current,
+                (None, Some(_)) => true,
+                _ => false,
+            });
+    }
+
+    /// Clear the dirty marker for `index` only if no newer revision was staged
+    /// while the button was being transferred.
+    fn mark_button_synced(&mut self, index: usize, sent: Option<u64>) {
+        let unchanged = match (sent, self.revisions.get(&index).copied()) {
+            (Some(sent), Some(current)) => sent == current,
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged {
+            self.dirty.remove(&index);
+        }
+    }
+}
+
 /// Open handle to one Ulanzi D200 with its staged icon state.
 pub struct UlanziDevice {
     writer: Arc<TokioMutex<DeviceWriter>>,
     reader: Option<DeviceReader>,
     id: String,
-    /// Desired on-device state, keyed by physical button index.
-    button_images: Mutex<HashMap<usize, ButtonImageData>>,
-    /// Buttons changed since the last successful sync. Only used by the
-    /// incremental path; a full layout clears it.
-    dirty: Mutex<HashSet<usize>>,
+    /// Desired on-device state plus dirty/revision/fingerprint bookkeeping.
+    icons: Mutex<IconState>,
+    /// Source of monotonic per-button revisions.
+    next_revision: AtomicU64,
     /// False until a full layout (`OutSetButtons`) was accepted, so a fresh
     /// device (or one cleared at startup) receives a complete manifest first.
     synced: AtomicBool,
@@ -211,8 +257,8 @@ impl UlanziDevice {
             writer: Arc::new(TokioMutex::new(writer)),
             reader: Some(reader),
             id,
-            button_images: Mutex::new(HashMap::new()),
-            dirty: Mutex::new(HashSet::new()),
+            icons: Mutex::new(IconState::default()),
+            next_revision: AtomicU64::new(0),
             synced: AtomicBool::new(false),
         })
     }
@@ -324,6 +370,18 @@ impl UlanziDevice {
             ));
         }
 
+        // Page switches resend every cell, so skip the expensive decode when
+        // the exact same source (and file metadata, for paths) is already
+        // staged. This keeps the daemon loop responsive without changing the
+        // "unchanged images are not marked dirty" invariant.
+        let fingerprint = Self::source_fingerprint(image_data);
+        {
+            let state = lock_unpoisoned(&self.icons);
+            if state.source_fingerprints.get(&index) == Some(&fingerprint) {
+                return Ok(false);
+            }
+        }
+
         // Decoding, resizing and PNG encoding are CPU-bound: keep them off the
         // async runtime so the clock and key forwarding stay responsive.
         let source = image_data.to_owned();
@@ -331,29 +389,45 @@ impl UlanziDevice {
             .await
             .map_err(|e| anyhow!("image processing task failed: {e}"))??;
 
-        let changed = {
-            let mut map = lock_unpoisoned(&self.button_images);
-            let changed = match map.get(&index) {
-                Some(existing) => existing.image != png_data,
-                None => true,
-            };
-            if changed {
-                map.insert(
-                    index,
-                    ButtonImageData {
-                        image: png_data,
-                        uuid: Uuid::now_v7(),
-                    },
-                );
-            }
-            changed
+        let mut state = lock_unpoisoned(&self.icons);
+        let changed = match state.images.get(&index) {
+            Some(existing) => existing.image != png_data,
+            None => true,
         };
-
         if changed {
-            lock_unpoisoned(&self.dirty).insert(index);
+            let revision = self.next_revision.fetch_add(1, Ordering::Relaxed) + 1;
+            state.images.insert(
+                index,
+                ButtonImageData {
+                    image: png_data,
+                    uuid: Uuid::now_v7(),
+                },
+            );
+            state.revisions.insert(index, revision);
+            state.dirty.insert(index);
         }
-
+        // Remember the source even when the rendered PNG is unchanged so the
+        // same page switch is not decoded again.
+        state.source_fingerprints.insert(index, fingerprint);
         Ok(changed)
+    }
+
+    /// Cheap fingerprint of an image source. Data URLs are hashed directly;
+    /// file paths also include size and modification time so replacing a file
+    /// in place is detected.
+    fn source_fingerprint(image_data: &str) -> u64 {
+        let mut hash = fnv1a(image_data.as_bytes());
+        if !image_data.starts_with("data:")
+            && let Ok(metadata) = std::fs::metadata(image_data)
+        {
+            hash ^= metadata.len().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            if let Ok(modified) = metadata.modified()
+                && let Ok(age) = modified.duration_since(SystemTime::UNIX_EPOCH)
+            {
+                hash ^= age.as_nanos() as u64;
+            }
+        }
+        hash
     }
 
     /// Decode/resize/PNG-encode `image_data` (data URL or file path) into a
@@ -386,11 +460,13 @@ impl UlanziDevice {
             warn!("Attempt to clear out-of-range button index {}", index);
             return false;
         }
-        let removed = lock_unpoisoned(&self.button_images)
-            .remove(&index)
-            .is_some();
+        let mut state = lock_unpoisoned(&self.icons);
+        let removed = state.images.remove(&index).is_some();
         if removed {
-            lock_unpoisoned(&self.dirty).insert(index);
+            let revision = self.next_revision.fetch_add(1, Ordering::Relaxed) + 1;
+            state.revisions.insert(index, revision);
+            state.dirty.insert(index);
+            state.source_fingerprints.remove(&index);
         }
         removed
     }
@@ -398,8 +474,13 @@ impl UlanziDevice {
     /// Remove **all** staged button images and send an empty full layout
     /// (clears all buttons on the device).
     pub async fn clear_all_images(&self) -> Result<bool> {
-        lock_unpoisoned(&self.button_images).clear();
-        lock_unpoisoned(&self.dirty).clear();
+        {
+            let mut state = lock_unpoisoned(&self.icons);
+            state.images.clear();
+            state.dirty.clear();
+            state.revisions.clear();
+            state.source_fingerprints.clear();
+        }
         self.synced.store(false, Ordering::Release);
         self.flush().await
     }
@@ -411,12 +492,18 @@ impl UlanziDevice {
     /// incremental updates via `OutSetButtonIcon` (`0x000d`), exactly like the
     /// official application, so a page switch no longer re-uploads every icon.
     ///
+    /// A button is removed from the dirty set only if its revision did not
+    /// change while the transfer was in flight, so an update staged during a
+    /// flush is never silently lost.
+    ///
     /// Returns `Ok(true)` when something was transferred, `Ok(false)` when the
     /// device was already up to date.
     pub async fn flush(&self) -> Result<bool> {
-        let images = lock_unpoisoned(&self.button_images).clone();
-
         if !self.synced.load(Ordering::Acquire) {
+            let (images, sent_revisions) = {
+                let state = lock_unpoisoned(&self.icons);
+                (state.images.clone(), state.revisions.clone())
+            };
             let entries = Self::all_entries(&images);
             let zip = tokio::task::spawn_blocking(move || Self::build_zip(&entries))
                 .await
@@ -425,7 +512,7 @@ impl UlanziDevice {
             self.send_file(CommandProtocol::OutSetButtons, &zip).await?;
 
             self.synced.store(true, Ordering::Release);
-            lock_unpoisoned(&self.dirty).clear();
+            lock_unpoisoned(&self.icons).retain_dirty_after_full_sync(&sent_revisions);
             info!(
                 "Sent full button layout ({} buttons, {} bytes)",
                 images.len(),
@@ -434,28 +521,38 @@ impl UlanziDevice {
             return Ok(true);
         }
 
-        let dirty = {
-            let set = lock_unpoisoned(&self.dirty);
-            let mut indices: Vec<usize> = set.iter().copied().collect();
+        let pending: Vec<(usize, Option<ButtonImageData>, Option<u64>)> = {
+            let state = lock_unpoisoned(&self.icons);
+            let mut indices: Vec<usize> = state.dirty.iter().copied().collect();
             indices.sort_unstable();
             indices
+                .into_iter()
+                .map(|index| {
+                    (
+                        index,
+                        state.images.get(&index).cloned(),
+                        state.revisions.get(&index).copied(),
+                    )
+                })
+                .collect()
         };
 
-        if dirty.is_empty() {
+        if pending.is_empty() {
             return Ok(false);
         }
 
-        for index in dirty {
-            let entry = (Self::index_to_keys(index), images.get(&index).cloned());
+        for (index, image, revision) in pending {
+            let entry = (Self::index_to_keys(index), image);
             let zip = tokio::task::spawn_blocking(move || Self::build_zip(&[entry]))
                 .await
                 .map_err(|e| anyhow!("ZIP build task failed: {e}"))??;
 
             self.send_file(CommandProtocol::OutSetButtonIcon, &zip)
                 .await?;
-            // Only clear once the transfer succeeded; a write error leaves the
-            // button dirty so the daemon's retry picks it up again.
-            lock_unpoisoned(&self.dirty).remove(&index);
+            // Only clear once the transfer succeeded and no newer revision was
+            // staged meanwhile; a write error leaves the button dirty so the
+            // daemon's retry picks it up again.
+            lock_unpoisoned(&self.icons).mark_button_synced(index, revision);
             debug!(
                 "Sent incremental icon update for button {} ({} bytes)",
                 index,
@@ -538,6 +635,19 @@ impl UlanziDevice {
         packet.to_vec()
     }
 
+    /// Write one output report with a bounded wait, so a stalled device can
+    /// never block the daemon loop forever. The writer lock is released on
+    /// timeout; the caller decides whether to retry.
+    async fn write_report(writer: &mut DeviceWriter, report: &[u8]) -> Result<()> {
+        match tokio::time::timeout(WRITE_TIMEOUT, writer.write_output_report(report)).await {
+            Ok(result) => Ok(result?),
+            Err(_) => Err(anyhow!(
+                "HID write timed out after {}s",
+                WRITE_TIMEOUT.as_secs()
+            )),
+        }
+    }
+
     async fn send_command(&self, command: CommandProtocol, payload: &[u8]) -> Result<()> {
         if payload.len() > MAX_COMMAND_PAYLOAD {
             return Err(anyhow!(
@@ -548,12 +658,8 @@ impl UlanziDevice {
         }
         let packet = Self::build_packet(command, payload, payload.len() as u32);
         let report = Self::output_report(&packet);
-        self.writer
-            .lock()
-            .await
-            .write_output_report(&report)
-            .await?;
-        Ok(())
+        let mut writer = self.writer.lock().await;
+        Self::write_report(&mut writer, &report).await
     }
 
     /// Stream a payload as a framed multi-packet transfer.
@@ -563,13 +669,15 @@ impl UlanziDevice {
     /// packet is a raw 1024-byte continuation chunk of the remaining payload.
     /// The writer lock is held for the whole transfer so no other command can
     /// be interleaved between continuation packets.
+    ///
+    /// Each report has its own timeout; if a transfer is cancelled by the
+    /// caller's flush timeout, the dirty markers survive and the next flush
+    /// re-sends a complete transfer (a partial sequence is replaced).
     async fn send_file(&self, command: CommandProtocol, data: &[u8]) -> Result<()> {
         let packets = Self::build_file_packets(command, data);
         let mut writer = self.writer.lock().await;
         for packet in &packets {
-            writer
-                .write_output_report(&Self::output_report(packet))
-                .await?;
+            Self::write_report(&mut writer, &Self::output_report(packet)).await?;
         }
         Ok(())
     }
@@ -674,6 +782,63 @@ mod tests {
         assert_eq!(UlanziDevice::index_to_keys(12), vec!["2_2"]);
         // The wide button spans the bottom two right-hand cells.
         assert_eq!(UlanziDevice::index_to_keys(13), vec!["3_2", "4_2"]);
+    }
+
+    #[test]
+    fn test_full_sync_keeps_buttons_updated_during_transfer_dirty() {
+        let mut state = IconState::default();
+        state.dirty.extend([1usize, 2]);
+        state.revisions.insert(1, 5);
+        state.revisions.insert(2, 6);
+
+        // The layout in flight was built from revision 5 for both buttons.
+        let mut sent = HashMap::new();
+        sent.insert(1, 5);
+        sent.insert(2, 5);
+        state.retain_dirty_after_full_sync(&sent);
+
+        assert!(!state.dirty.contains(&1), "unchanged button must be clean");
+        assert!(
+            state.dirty.contains(&2),
+            "button updated during the transfer must stay dirty"
+        );
+    }
+
+    #[test]
+    fn test_incremental_sync_keeps_newer_revision_dirty() {
+        let mut state = IconState::default();
+        state.dirty.insert(4);
+        state.revisions.insert(4, 9);
+        state.mark_button_synced(4, Some(9));
+        assert!(!state.dirty.contains(&4));
+
+        state.dirty.insert(4);
+        state.revisions.insert(4, 10);
+        state.mark_button_synced(4, Some(9));
+        assert!(
+            state.dirty.contains(&4),
+            "a newer revision must remain dirty"
+        );
+    }
+
+    #[test]
+    fn test_source_fingerprint_tracks_source_changes() {
+        let a = UlanziDevice::source_fingerprint("data:image/png;base64,AAAA");
+        let b = UlanziDevice::source_fingerprint("data:image/png;base64,AAAB");
+        assert_eq!(
+            a,
+            UlanziDevice::source_fingerprint("data:image/png;base64,AAAA")
+        );
+        assert_ne!(a, b);
+
+        // Missing files still hash deterministically (the decode step reports
+        // the error); existing files also include size/mtime metadata.
+        let missing = std::env::temp_dir().join("rs-ulanzi-d200-missing-icon.png");
+        let path = missing.to_string_lossy().to_string();
+        assert_eq!(
+            UlanziDevice::source_fingerprint(&path),
+            UlanziDevice::source_fingerprint(&path)
+        );
     }
 
     fn read_zip(bytes: &[u8]) -> zip::ZipArchive<Cursor<Vec<u8>>> {

@@ -38,7 +38,11 @@ fi
 # ---------- Check that the binary exists ----------
 if [ ! -f "$BINARY_PATH" ]; then
     echo "Error: Binary not found at $BINARY_PATH"
-    echo "Make sure you have built the project: cargo build --$MODE"
+    if [ "$MODE" = "debug" ]; then
+        echo "Make sure you have built the project: cargo build"
+    else
+        echo "Make sure you have built the project: cargo build --release"
+    fi
     exit 1
 fi
 
@@ -54,7 +58,7 @@ if [ ! -d "$ASSETS_SRC" ]; then
 fi
 
 if [ ! -f "$CONFIG_YAML" ]; then
-    echo "Error: $CONFIG_YAML directory not found"
+    echo "Error: $CONFIG_YAML file not found"
     exit 1
 fi
 

@@ -1,5 +1,15 @@
 # Fork releases (Iwo24pl/rs-ulanzi-d200)
 
+## 0.4.0
+* HID reliability: every output report write is now bounded by a 5 s timeout, so a stalled device can no longer freeze startup, keep-alive, brightness changes, flushes or shutdown. Startup installs SIGINT/SIGTERM/Ctrl-C handling before device setup (and no longer treats a failed Ctrl-C registration as a shutdown request).
+* Failed flushes still attempt every device instead of skipping the rest, and a pending 500 ms retry is no longer shortened by later plugin commands; flushes are no longer cancelled mid-write by a whole-pass timeout.
+* Disconnected devices are handled: a reader task error/EOF removes the device from the active set, clears its button state, emits a disconnect event and unregisters it from OpenDeck. Button dedup is now per device and button, orphan releases without a prior press are dropped, and outbound key events never block the HID loop if OpenDeck stalls.
+* Plugin mode exits nonzero when the `openaction` runtime fails instead of appearing to shut down cleanly.
+* Icon staging no longer loses updates staged while a flush transfer is in flight (per-button revisions), and page switches no longer re-decode unchanged images (source fingerprint pre-check).
+* Small-window fixes: the startup frame is recorded in `last_window` (no immediate duplicate), failed keep-alive writes are retried on the next tick, the startup full layout counts toward the flush rate limit, and cycling the display mode no longer blocks the event loop for 60 ms.
+* Config parsing is lenient: out-of-range `brightness`/`display_mode`/`stats_interval_ms` values, a non-mapping `label_style`, and empty/comment-only YAML files no longer discard valid fields (values are clamped/repaired on load). `stats_interval_ms` minimum raised to 200 ms to match `sysinfo`'s CPU refresh interval, and the first CPU sample is no longer stale.
+* Trace log retries opening in append mode after a transient startup failure; `swprobe` only sends the Windows `0x00` report-ID prefix on Windows; `pack.sh` error messages fixed.
+
 ## 0.3.0
 * **Breaking:** the plugin id is now `io.github.Iwo24pl.rs-ulanzi-d200` (was `com.iwo24pl.rs-ulanzi-d200`). This covers the manifest `PluginUUID`, the action UUID (`… .cycle`), the `.sdPlugin` folder, the release zip and the icon asset.
 * OpenDeck treats the renamed plugin as a new plugin: after installing the update, remove the old `com.iwo24pl.rs-ulanzi-d200` entry and re-add the Screen Switch action. The binary name, device namespace (`e9`) and configuration format are unchanged.

@@ -9,14 +9,22 @@
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::path::Path;
+use std::time::{Duration, Instant};
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
 #[cfg(feature = "nvidia")]
 use nvml_wrapper::Nvml;
 
+/// `sysinfo` computes CPU usage from the delta between two refreshes; it needs
+/// roughly `MINIMUM_CPU_UPDATE_INTERVAL` (~200 ms) between them or the result is
+/// 0/stale. Skip refreshes that arrive sooner and reuse the last sample.
+const MIN_CPU_REFRESH_INTERVAL: Duration = Duration::from_millis(200);
+
 /// Sampler for CPU, memory and GPU utilization percentages.
 pub struct SystemMonitor {
     sys: System,
+    last_cpu_refresh: Instant,
+    cpu_usage: u8,
     #[cfg(feature = "nvidia")]
     nvml: Option<Nvml>,
 }
@@ -36,6 +44,8 @@ impl SystemMonitor {
 
         Self {
             sys,
+            last_cpu_refresh: Instant::now(),
+            cpu_usage: 0,
             #[cfg(feature = "nvidia")]
             nvml,
         }
@@ -43,10 +53,16 @@ impl SystemMonitor {
 
     /// Returns (CPU usage %, Memory usage %, GPU usage %)
     pub fn get_metrics(&mut self) -> (u8, u8, u8) {
-        self.sys.refresh_cpu_usage();
+        // The first refresh after construction is unreliable until the minimum
+        // interval has elapsed; keep the previous sample (0 initially) then.
+        if self.last_cpu_refresh.elapsed() >= MIN_CPU_REFRESH_INTERVAL {
+            self.sys.refresh_cpu_usage();
+            self.last_cpu_refresh = Instant::now();
+            self.cpu_usage = self.sys.global_cpu_usage() as u8;
+        }
         self.sys.refresh_memory();
 
-        let cpu_usage = self.sys.global_cpu_usage() as u8;
+        let cpu_usage = self.cpu_usage;
 
         let total_mem = self.sys.total_memory();
         let used_mem = self.sys.used_memory();

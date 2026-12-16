@@ -161,13 +161,19 @@ async fn main() -> Result<()> {
             info_str,
         ];
 
-        // Keep handle so we can detect when OpenDeck disconnects
+        // Keep handle so we can detect when OpenDeck disconnects. The task
+        // returns the runtime result so plugin mode can exit nonzero when
+        // openaction fails instead of looking like a clean shutdown.
         let oa_handle = tokio::spawn(async move {
             info!("Running OpenAction Runtime...");
-            if let Err(e) = openaction::run(oa_args).await {
-                error!("OpenAction Runtime Error: {}", e);
+            let res = openaction::run(oa_args)
+                .await
+                .map_err(|e| anyhow::anyhow!("OpenAction Runtime Error: {e}"));
+            match &res {
+                Ok(()) => info!("OpenAction Runtime exited"),
+                Err(e) => error!("{}", e),
             }
-            info!("OpenAction Runtime exited");
+            res
         });
 
         // Register the action with the cycle sender
@@ -223,6 +229,15 @@ async fn main() -> Result<()> {
                             warn!("register_device failed for {}: {}", device_id, e);
                         }
                     }
+                    daemon::HardwareEvent::DeviceDisconnected { device_id } => {
+                        crate::openaction_client::forget_device(&known_devices, &device_id).await;
+                        info!("Unregistering device {} from OpenDeck", device_id);
+                        if let Err(e) =
+                            openaction::device_plugin::unregister_device(device_id.clone()).await
+                        {
+                            warn!("unregister_device failed for {}: {}", device_id, e);
+                        }
+                    }
                 }
             }
         });
@@ -247,8 +262,16 @@ async fn main() -> Result<()> {
                     info!("Daemon exited");
                     res?;
                 }
-                _ = oa_handle => {
-                    info!("OpenAction runtime ended; shutting down driver");
+                joined = oa_handle => {
+                    match joined {
+                        Ok(Ok(())) => {
+                            info!("OpenAction runtime ended; shutting down driver");
+                        }
+                        Ok(Err(e)) => return Err(e),
+                        Err(e) => {
+                            return Err(anyhow::anyhow!("OpenAction runtime task failed: {}", e));
+                        }
+                    }
                 }
             }
         } else {

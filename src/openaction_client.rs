@@ -35,6 +35,13 @@ pub async fn remember_device(devices: &KnownDevices, device_id: &str) {
     }
 }
 
+/// Forget a device ID so `plugin_ready` does not re-register a disconnected
+/// device.
+pub async fn forget_device(devices: &KnownDevices, device_id: &str) {
+    let mut guard = devices.lock().await;
+    guard.retain(|d| d != device_id);
+}
+
 /// Commands/events sent from the OpenAction bridge to the daemon loop.
 #[allow(dead_code)]
 #[derive(Debug)]

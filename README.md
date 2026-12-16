@@ -106,7 +106,7 @@ Optional fields:
 | `brightness` | `100` | Screen brightness in percent (`0`–`100`). |
 | `display_mode` | `0` | Status display mode: `0` stats, `1` clock, `2` blank. |
 | `label_style` | `{}` | YAML map sent to the device as JSON label styling. |
-| `stats_interval_ms` | `1000` | CPU/RAM/GPU sampling period in milliseconds (clamped to `100`–`60000`). |
+| `stats_interval_ms` | `1000` | CPU/RAM/GPU sampling period in milliseconds (clamped to `200`–`60000`). |
 
 Invalid values are clamped or reset to defaults on load; missing fields use
 their defaults. See [docs/configuration.md](docs/configuration.md) for details.

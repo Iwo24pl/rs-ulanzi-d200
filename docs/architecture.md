@@ -37,8 +37,8 @@ standalone WebSocket *server* mode is not implemented in this fork.
                      +-------------------+  |
                      v                      |
           UlanziDevice (device.rs)      main.rs forwarder:
-          - writer: tokio Mutex            key_down / key_up / register_device
-          - reader task -> device_input_tx
+          - writer: tokio Mutex            key_down / key_up / register_device /
+          - reader task -> device_input_tx unregister_device
                      |
                      v
                HID (async-hid)
@@ -83,12 +83,16 @@ standalone WebSocket *server* mode is not implemented in this fork.
      arguments (`-port`, `-pluginUUID`, `-registerEvent`, `-info`);
    - `CycleStatusWindow` is registered as an action;
    - a forwarder task consumes `HardwareEvent`s and calls
-     `device_plugin::key_down`, `key_up`, or `register_device`. Device IDs are
-     remembered via `KnownDevices` so `plugin_ready` can re-register devices
-     whose initial `register_device` happened before the WebSocket was ready.
+     `device_plugin::key_down`, `key_up`, `register_device`, or
+     `unregister_device` (plus `KnownDevices` bookkeeping so `plugin_ready`
+     re-registers only live devices, including ones whose initial
+     `register_device` happened before the WebSocket was ready).
 6. In plugin or daemon mode, `UlanziDaemon::new(...).await?.run().await?` runs.
-   In plugin mode it is raced against the OpenAction runtime task; whichever
-   ends first shuts the driver down.
+   In plugin mode it is raced against the OpenAction runtime task; an error
+   from `openaction::run` propagates out of `main` (nonzero exit) instead of
+   looking like a clean shutdown. `UlanziDaemon::run` installs signal handling
+   before any device I/O, so Ctrl-C/SIGINT works even while startup is stalled
+   on a device.
 7. With neither `--daemon` nor `--pluginUUID`, the process logs usage and
    exits successfully.
 
@@ -98,17 +102,25 @@ standalone WebSocket *server* mode is not implemented in this fork.
 in `devices: HashMap<String, UlanziDevice>` (keyed by the `e9-…` device ID). A
 missing device at startup is only a warning; there is no hot-plug loop.
 
-`run` performs initial device setup for every connected device:
+`run` installs the shutdown future first, then performs initial device setup
+for every connected device (cancellable by shutdown):
 
 1. `clear_all_images()` – sends an empty full layout so the device starts
-   clean.
+   clean. A successful startup clear sets `last_flush_time` so a queued
+   incremental update respects `MIN_FLUSH_INTERVAL`.
 2. `set_brightness(config.brightness)` and `set_label_style(config.label_style)`.
-3. Sends the initial small-window frame with the current local time.
-4. Emits `HardwareEvent::DeviceConnected`.
+3. Sends the initial small-window frame with the current local time and records
+   it in `last_window` when at least one device accepted it (so the first
+   keep-alive tick does not resend an identical frame).
+4. Emits `HardwareEvent::DeviceConnected` (non-blocking `try_send`).
 5. `take_reader()` hands the HID input stream to a spawned reader task.
 
 Any plugin commands already queued are then drained and applied, followed by
 a flush.
+
+Every HID output report write is bounded by a 5 s timeout in `device.rs`, so a
+stalled device errors out instead of hanging startup, keep-alive, brightness
+or shutdown.
 
 ### Main event loop
 
@@ -116,11 +128,12 @@ The loop is a `tokio::select!` over:
 
 | Arm | Trigger | Action |
 |-----|---------|--------|
-| shutdown | SIGINT/SIGTERM (Unix) or Ctrl-C (Windows) | break |
+| shutdown | SIGINT/SIGTERM (Unix) or Ctrl-C (Windows) | break (signal-registration errors are logged and never cause a spurious shutdown) |
 | plugin commands | `BridgeEvent` from `plugin_cmd_rx` | drain all pending commands, apply each, `schedule_flush()` |
 | flush deadline | debounced deadline | `perform_flush()` |
-| keep-alive | every 100 ms | send small-window frame to all devices only if it changed |
-| device input | `(device_id, ButtonEvent)` from reader tasks | `handle_device_event()` |
+| keep-alive | every 100 ms | send small-window frame to all devices only if it changed and at least one accepted it |
+| mode repeat | 60 ms after a mode cycle | re-send the mode-change frame |
+| device input | `DeviceInput::Button` or `ReaderEnded` from reader tasks | `handle_device_event()` / `handle_reader_ended()` |
 | system monitor | every `config.stats_interval_ms` | refresh CPU/mem/GPU usage |
 | cycle command | `()` on `cycle_rx` | `cycle_small_window()` |
 
@@ -131,13 +144,19 @@ Plugin image updates are staged in memory and sent by a debounced flush:
 - `DEBOUNCE_DELAY` = 50 ms after the last plugin command;
 - `MIN_FLUSH_INTERVAL` = 150 ms between flushes (lets the firmware finish
   applying the previous transfer before the next starts);
-- `FLUSH_TIMEOUT` = 15 s for a whole flush pass;
-- on failure or timeout, the device keeps its dirty set and the flush is
-  retried after `FLUSH_RETRY_DELAY` = 500 ms.
+- every device is flushed on each pass even if another failed; there is no
+  whole-pass timeout because each HID report write is individually bounded
+  (5 s), so a flush is never cancelled mid-write;
+- on failure, the device keeps its dirty set and the flush is retried after
+  `FLUSH_RETRY_DELAY` = 500 ms. Later plugin commands may schedule an earlier
+  flush for new work but `schedule_flush()` never moves the deadline ahead of
+  a pending retry.
 
 A successful flush that actually transferred data clears `last_window`, forcing
 the keep-alive to re-send the status frame within 100 ms because a repaint can
-clobber the small window.
+clobber the small window. A keep-alive frame is only recorded in `last_window`
+when at least one device accepted it; a total failure is retried on the next
+tick.
 
 ### Small status window
 
@@ -147,17 +166,27 @@ frame changes about once per second even though the tick is 100 ms. Unchanged
 frames are skipped to avoid firmware flicker.
 
 `cycle_small_window` rotates `status (0) → clock (1) → clear (2) → status`,
-saves the config, sends the frame, waits 60 ms and sends it again (the firmware
-renders one frame behind, so a single mode-change frame still shows the old
-mode until the next one arrives), then records the frame as `last_window`.
+saves the config, records the frame as `last_window`, sends it, and schedules a
+second send after 60 ms (`pending_repeat`) that the event loop fires, so the
+loop is not blocked for 60 ms and a keep-alive tick cannot interleave a stale
+frame (the firmware renders one frame behind, so a single mode-change frame
+still shows the old mode until the next one arrives).
 
 ### Button events and deduplication
 
 Reader tasks parse HID reports (`UlanziDevice::parse_report`) and forward
-`(device_id, ButtonEvent)` on `device_input_tx`. `handle_device_event`
-deduplicates per button index: the same edge (press or release) twice in a row
-is dropped as a phantom re-trigger. Accepted edges become
-`HardwareEvent::KeyDown` / `KeyUp` on `hw_event_tx`.
+`DeviceInput::Button { device_id, event }` on `device_input_tx`. When a reader
+ends (read error / unplug) it sends `DeviceInput::ReaderEnded`; the daemon
+removes the device from `devices`, clears its per-device `pressed_state`, and
+emits `HardwareEvent::DeviceDisconnected` so `main.rs` unregisters it from
+OpenDeck and forgets it in `KnownDevices`.
+
+`handle_device_event` deduplicates per `(device_id, button_index)`: the same
+edge (press or release) twice in a row is dropped as a phantom re-trigger, and
+a release with no preceding press is dropped as an orphan. Accepted edges
+become `HardwareEvent::KeyDown` / `KeyUp` via non-blocking `try_send` on
+`hw_event_tx` (dropped with a warning if OpenDeck's forwarder stalled and the
+queue is full).
 
 ### Plugin commands
 
@@ -170,8 +199,9 @@ is dropped as a phantom re-trigger. Accepted edges become
 - `ClearImage { device_id, position }`: same position check; removes the
   staged image.
 - `SetBrightness { device_id, brightness }`: sends immediately.
-- `DeviceConnected` / `DeviceDisconnected`: ignored (device lifecycle is
-  driven by startup discovery in this version).
+- `DeviceConnected` / `DeviceDisconnected`: ignored (local device lifecycle is
+  driven by discovery in `main.rs`/`daemon.rs`; OpenDeck's own connect events
+  do not add or remove local HID handles).
 
 ## Device layer (`device.rs`)
 
@@ -180,22 +210,29 @@ See [protocol.md](protocol.md) for wire details. In short:
 - **Connection**: enumerate HID devices, pick VID `0x2207`, PID `0x0019`,
   usage page `0x000c`; open it; derive a stable ID (`e9-<serial>` or
   `e9-<fnv1a-hash-of-path>`).
-- **Staged images**: `button_images: Mutex<HashMap<usize, ButtonImageData>>`
-  (physical button index 0–13 → PNG bytes + UUID v7), `dirty: Mutex<HashSet<usize>>`,
-  and `synced: AtomicBool`.
-- **Image pipeline**: `set_button_image` decodes a data URL or loads a file,
-  resizes to a 196×196 canvas preserving aspect ratio (transparent padding if
-  the source has alpha, else black), encodes PNG **on a blocking thread**, and
-  stores it only if the PNG bytes differ from the current image. Changed
-  buttons are added to `dirty`. `clear_button_image` removes an entry and marks
-  it dirty only if something was removed.
+- **Staged images**: `icons: Mutex<IconState>` holding
+  `images: HashMap<usize, ButtonImageData>` (physical button index 0–13 → PNG
+  bytes + UUID v7), `dirty: HashSet<usize>`, monotonic per-button `revisions`,
+  and `source_fingerprints`; plus `synced: AtomicBool`. Snapshot and dirty
+  bookkeeping share one mutex and each staged change bumps the button's
+  revision, so an image staged while a transfer is in flight stays dirty.
+- **Image pipeline**: `set_button_image` first compares a cheap source
+  fingerprint (FNV-1a of the data URL, or path + size + mtime for files) and
+  skips decode/resize/encode when the same source is already staged (page
+  switches resend every cell). Otherwise it decodes a data URL or loads a
+  file, resizes to a 196×196 canvas preserving aspect ratio (transparent
+  padding if the source has alpha, else black), encodes PNG **on a blocking
+  thread**, and stores it only if the PNG bytes differ from the current image.
+  Changed buttons are added to `dirty`. `clear_button_image` removes an entry
+  and marks it dirty only if something was removed.
 - **Synchronisation**:
   - First flush (`synced == false`): build one ZIP with all 14 buttons (15 grid
     keys) and send `OutSetButtons (0x0001)`. On success mark `synced = true`
-    and clear `dirty`.
+    and drop dirty markers only for buttons whose revision did not change
+    during the transfer.
   - Later flushes: for each dirty index (sorted), build a one-button ZIP and
     send `OutSetButtonIcon (0x000d)`. An index is removed from `dirty` only
-    after its transfer succeeds.
+    after its transfer succeeds and no newer revision was staged meanwhile.
   - `flush()` returns `Ok(true)` if anything was sent, `Ok(false)` if the device
     was already up to date.
 - **Wide button**: physical index 13 maps to grid keys `3_2` and `4_2`
@@ -206,7 +243,10 @@ See [protocol.md](protocol.md) for wire details. In short:
   `{"State":0,"ViewParam":[{"Text":"","Icon":"…"}]}` (empty `Icon` to clear).
 - **Packet I/O**: all writes go through the device's `tokio::sync::Mutex`
   writer; a multi-packet file transfer holds the lock for the entire transfer.
-  On Windows every 1024-byte packet is prefixed with a `0x00` report-ID byte.
+  Each output report write is wrapped in `tokio::time::timeout` (5 s,
+  `WRITE_TIMEOUT`), so a stalled device fails with an error instead of
+  blocking the daemon loop. On Windows every 1024-byte packet is prefixed with
+  a `0x00` report-ID byte.
 
 ## OpenAction / OpenDeck integration
 
@@ -249,6 +289,10 @@ The namespace `e9` matches `DeviceNamespace` in `manifest.json` and
 
 - CPU and memory: `sysinfo` (`global_cpu_usage`, `used_memory / total_memory`),
   rounded down to whole percent.
+- CPU refreshes are skipped and the previous sample reused until at least
+  200 ms (`MIN_CPU_REFRESH_INTERVAL`) have elapsed since the last refresh,
+  because `sysinfo` computes usage from the delta between refreshes; this also
+  avoids a stale/zero first sample right after construction.
 - GPU: first try NVML (NVIDIA, optional dependency behind default feature
   `nvidia`, uses `nvml.dll` on Windows). If NVML is unavailable or has no
   device, Linux falls back to scanning `/sys/class/drm/cardN`:
@@ -261,9 +305,11 @@ The namespace `e9` matches `DeviceNamespace` in `manifest.json` and
   (`info`, `debug`, `trace`).
 - `tlog!` writes timestamped lines (`HH:MM:SS.mmm`) to
   `<temp>/rs-ulanzi-d200-trace.log`, truncated on each start. On Windows this
-  is `%TEMP%\rs-ulanzi-d200-trace.log`. It records startup banner, raw HID
-  reports, parsed and duplicate button events, forwarded OpenAction events,
-  plugin commands, small-window frames, cycles, and flush begin/done/skip/fail.
+  is `%TEMP%\rs-ulanzi-d200-trace.log`. If the initial open failed, the next
+  `tlog!` retries in append mode instead of staying disabled forever. It
+  records startup banner, raw HID reports, parsed and duplicate button events,
+  forwarded OpenAction events, plugin commands, small-window frames, cycles,
+  and flush begin/done/skip/fail.
 
 ## Build, packaging, CI
 

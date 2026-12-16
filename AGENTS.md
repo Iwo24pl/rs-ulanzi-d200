@@ -135,13 +135,24 @@ by inspection and say so.
 - **Per-device / per-button change tracking**: unchanged images, clearing an
   empty cell, or commands for an unknown device must not mark anything dirty.
 - **Small-window hygiene**: payload is `mode|cpu|mem|time|gpu|24H|`; identical
-  frames are skipped by the keep-alive; a successful flush clears `last_window`
-  to re-send the status frame; mode cycles send twice with a 60 ms gap.
+  frames are skipped by the keep-alive; `last_window` is only updated when a
+  frame was actually accepted by a device; a successful flush clears
+  `last_window` to re-send the status frame; mode cycles send twice with a
+  60 ms gap (the second send is scheduled on the event loop, never slept on
+  while holding `&mut self`).
 - **Startup robustness**: config load failure in plugin/daemon mode falls back
   to defaults but keeps the resolved `filepath`; `display_mode`/brightness/
-  `stats_interval_ms` are clamped in `validate()` (zero interval would panic);
-  device IDs sanitize serials and hash the fallback path instead of embedding
-  `Debug` output.
+  `stats_interval_ms` are repaired in `validate()` (stats interval clamps to
+  200 ms–60 s); out-of-range YAML integers, non-mapping `label_style` and empty
+  files no longer discard valid sibling fields; device IDs sanitize serials and
+  hash the fallback path instead of embedding `Debug` output.
+- **Bounded HID writes / non-blocking loop**: every output report write is
+  wrapped in `WRITE_TIMEOUT` (5 s) in `device.rs`; key/connect outbound events
+  use `try_send`; failed flush retries are protected from earlier deadlines by
+  `schedule_flush`; shutdown signals are installed before initial device setup.
+- **Device lifecycle**: a reader task that ends sends `ReaderEnded`; the daemon
+  removes the device, clears its per-device button dedup state and emits
+  `DeviceDisconnected` (forwarder calls `unregister_device` and forgets the ID).
 - **Config resolution**: relative `config.yaml` prefers the executable
   directory before the CWD so saves work under OpenDeck on Windows.
 - **Diagnostics**: `trace::init()` and `tlog!` are always on; the trace file is
@@ -163,7 +174,7 @@ These must stay in sync (a test in `src/action.rs` enforces part of it):
 - Device namespace `e9` in `DEVICE_NAMESPACE` (`device.rs`) and
   `DeviceNamespace` (`manifest.json`).
 - Version in `Cargo.toml` and `src/manifest.json` `Version` (currently
-  `0.3.0`); bump both together and update the icon asset name in
+  `0.4.0`); bump both together and update the icon asset name in
   `manifest.json` if the plugin ID ever changes again.
 - Binary names `rs-ulanzi-d200.exe` / `rs-ulanzi-d200` in manifest `CodePaths`,
   `CodePathWin`, `CodePathLin`, and the pack scripts.

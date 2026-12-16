@@ -12,32 +12,50 @@ use std::fs::File;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
 
-static LOG: OnceLock<Option<Mutex<File>>> = OnceLock::new();
+/// `None` means the last open attempt failed; [`logf`] retries opening the file
+/// (in append mode) so a transient failure at startup does not disable tracing
+/// for the rest of the process.
+static LOG: OnceLock<Mutex<Option<File>>> = OnceLock::new();
+
+fn trace_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("rs-ulanzi-d200-trace.log")
+}
+
+fn open_trace(truncate: bool) -> Option<File> {
+    let path = trace_path();
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).append(!truncate);
+    if truncate {
+        options.truncate(true);
+    }
+    match options.open(&path) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            eprintln!("trace: cannot open {}: {}", path.display(), e);
+            None
+        }
+    }
+}
+
+fn log_mutex() -> &'static Mutex<Option<File>> {
+    LOG.get_or_init(|| Mutex::new(None))
+}
 
 /// Open (and truncate) the trace file. Called once at startup.
 pub fn init() {
-    let _ = LOG.get_or_init(|| {
-        let path = std::env::temp_dir().join("rs-ulanzi-d200-trace.log");
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&path)
-        {
-            Ok(f) => Some(Mutex::new(f)),
-            Err(e) => {
-                eprintln!("trace: cannot open {}: {}", path.display(), e);
-                None
-            }
-        }
-    });
+    let mut guard = log_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = open_trace(true);
 }
 
-/// Append one timestamped line. Silently a no-op if the file is unavailable.
+/// Append one timestamped line. Retries a previously failed open in append
+/// mode; a no-op if the file is still unavailable.
 pub fn logf(args: Arguments<'_>) {
-    let Some(Some(file)) = LOG.get() else { return };
+    let mut guard = log_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = open_trace(false);
+    }
+    let Some(file) = guard.as_mut() else { return };
     let ts = chrono::Local::now().format("%H:%M:%S%.3f");
-    let Ok(mut guard) = file.lock() else { return };
-    let _ = writeln!(guard, "[{}] {}", ts, args);
-    let _ = guard.flush();
+    let _ = writeln!(file, "[{}] {}", ts, args);
+    let _ = file.flush();
 }

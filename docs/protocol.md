@@ -159,6 +159,9 @@ correctly.
 
 Processing (on a blocking thread):
 
+0. Before decoding, a cheap source fingerprint (FNV-1a of the data URL, or
+   path + size + mtime for files) is compared with the last staged source for
+   that index; identical page-switch resends skip decode/resize/encode.
 1. Decode the source image.
 2. Resize into a 196 × 196 square, preserving aspect ratio (Triangle filter;
    scale clamped to at least 1 px per axis). Padding is transparent if the
@@ -177,8 +180,10 @@ These behaviours are encoded in `src/daemon.rs` and the changelog:
   plugin commands are debounced for 50 ms. (Upstream needed a 500 ms interval
   with full re-uploads; this fork reduced it once only changed buttons are
   transferred.)
-- If an icon transfer fails or times out (15 s overall flush timeout), the
-  dirty markers survive and the flush is retried 500 ms later.
+- If an icon transfer fails or times out (each HID output report write is
+  bounded at 5 s; there is no whole-flush cancellation that could interrupt a
+  write), the dirty markers survive and the flush is retried 500 ms later.
+  Later plugin commands never shorten that retry deadline.
 - A repaint can overwrite the small status window, so after a flush that
   transferred data the next keep-alive frame is forced within 100 ms.
 - The small window renders one frame behind: after a mode cycle the frame is
@@ -195,7 +200,8 @@ These behaviours are encoded in `src/daemon.rs` and the changelog:
 - `cargo run --example swprobe -- [seconds-per-variant]` – writes five
   small-window payload variants (`5-field` vs `7-field +24H`, `HH:MM:SS` vs
   `HH:MM`, optional weekday suffix) one after another and logs them to
-  `<temp>/swprobe.log`, to visually compare rendering on the device. It always
-  prefixes the `0x00` Windows report-ID byte.
+  `<temp>/swprobe.log`, to visually compare rendering on the device. It
+  prefixes the `0x00` Windows report-ID byte only on Windows, matching
+  `UlanziDevice::output_report`.
 
 Both examples require a physical device and are for manual diagnosis, not CI.

@@ -18,10 +18,17 @@ display_mode: 0 # 0 = status, 1 = clock, 2 = clear
 | `brightness` | integer (u8) | `100` | clamped to `<= 100` | Device screen brightness in percent, applied at startup and via OpenDeck's brightness event. |
 | `display_mode` | integer (u8) | `0` | `0`, `1`, or `2`; anything else falls back to `0` with a warning | What the wide status tile shows: `0` = PC stats (status), `1` = clock, `2` = clear/blank. Changed at runtime by the **Screen Switch** action and persisted via `save()`. |
 | `label_style` | mapping | `{}` | – | Arbitrary JSON/YAML object serialized to JSON and sent to the device as `OutSetLabelStyle` (`0x000b`) at startup. |
-| `stats_interval_ms` | integer (u64) | `1000` | clamped to `100..=60000` | How often CPU/memory/GPU usage are sampled. Values below 100 ms are clamped because `tokio::time::interval` panics on a zero period and the firmware cannot usefully refresh faster. |
+| `stats_interval_ms` | integer (u64) | `1000` | clamped to `200..=60000` | How often CPU/memory/GPU usage are sampled. Values below 200 ms are clamped because `tokio::time::interval` panics on a zero period and `sysinfo` needs roughly that much time between CPU refreshes for a meaningful delta. |
 
 Missing fields fall back to their defaults (`#[serde(default)]`).
 `filepath` is an internal field, skipped in serialization.
+
+Typed values are parsed leniently before `validate()`: out-of-range integers
+are repaired/clamped rather than failing the whole file, a non-mapping
+`label_style` logs a warning and becomes `{}`, and an empty or comment-only
+YAML document loads as the defaults. Valid sibling fields are preserved.
+`validate()` converts brightness to `<= 100`, `display_mode` to `0..=2`
+(otherwise status), and `stats_interval_ms` to `200..=60000`.
 
 ## Path resolution
 
@@ -61,10 +68,12 @@ status (0) -> clock (1) -> clear (2) -> status (0)
 Each cycle:
 
 1. updates `config.display_mode` and saves the config;
-2. sends the small-window frame to all devices, waits 60 ms, and sends it
-   again (the firmware renders one frame behind);
-3. updates the daemon's remembered `last_window` so the keep-alive does not
-   immediately resend the same frame.
+2. records the new frame in `last_window` and sends it to all devices
+   immediately, then schedules a second send 60 ms later on the event loop
+   (the firmware renders one frame behind) without blocking input, keep-alive
+   or flushes;
+3. the repeat re-sends the same frame so the keep-alive does not interleave an
+   older one.
 
 The mode sent to the device is the `mode` field of the small-window payload
 (see [protocol.md](protocol.md#small-status-window)).

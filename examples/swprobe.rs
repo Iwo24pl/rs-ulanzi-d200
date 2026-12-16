@@ -20,10 +20,17 @@ fn framed_packet(payload: &[u8]) -> Vec<u8> {
     packet.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     packet.extend_from_slice(payload);
     packet.resize(PACKET_SIZE, 0);
-    let mut out = Vec::with_capacity(PACKET_SIZE + 1);
-    out.push(0x00);
-    out.extend_from_slice(&packet);
-    out
+    #[cfg(windows)]
+    {
+        let mut out = Vec::with_capacity(PACKET_SIZE + 1);
+        out.push(0x00);
+        out.extend_from_slice(&packet);
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        packet
+    }
 }
 
 #[tokio::main]
